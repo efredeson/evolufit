@@ -22,9 +22,13 @@
     const node = root.querySelector("#auth-message");
     if (node) { node.textContent = message; node.dataset.kind = kind; }
   };
-  // The root URL is currently allow-listed in the Supabase dashboard.
-  // Return to the currently deployed Beta path (GitHub Pages or Vercel).
-  const redirect = () => new URL("./", window.location.href).href;
+  // Restrict authentication redirects to the documented production and legacy sites.
+  // Preview and local deployments return to the official production site.
+  const redirect = () => {
+    const {origin, pathname} = window.location;
+    const legacy = origin === "https://efredeson.github.io" && pathname.startsWith("/evolufit/beta/");
+    return legacy ? "https://efredeson.github.io/evolufit/beta/" : "https://evolufit-lake.vercel.app/beta/";
+  };
   const show = () => {
     root.hidden = false;
     document.documentElement.classList.add("cloud-pending");

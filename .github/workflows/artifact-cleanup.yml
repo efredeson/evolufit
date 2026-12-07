@@ -1,0 +1,197 @@
+name: EvoluFit - Limpeza de artefatos
+
+on:
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: "Primeiro execute previa. Depois selecione excluir."
+        type: choice
+        options:
+          - previa
+          - excluir
+        default: previa
+        required: true
+      confirmacao:
+        description: "Para excluir, cole a frase EXCLUIR + codigo exibida no Summary da previa."
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  actions: write
+
+concurrency:
+  group: evolufit-artifact-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    if: github.repository == 'efredeson/evolufit' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Conferir plano e limpar apenas artefatos autorizados
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLEANUP_MODE: ${{ inputs.modo }}
+          CLEANUP_CONFIRMATION: ${{ inputs.confirmacao }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import hmac
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.request
+          import urllib.error
+
+          REPO = "efredeson/evolufit"
+          KEEP = 2
+
+          def api(path, method="GET"):
+              request = urllib.request.Request(
+                  "https://api.github.com/repos/" + REPO + path,
+                  headers={
+                      "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "evolufit-artifact-cleanup",
+                  },
+                  method=method,
+              )
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  if method == "DELETE":
+                      if response.status != 204:
+                          raise RuntimeError("Resposta inesperada ao excluir.")
+                      return None
+                  return json.load(response)
+
+          def category(name):
+              if re.fullmatch(r"EvoluFit-Android-Nativo-debug-APK", name):
+                  return "Android APK"
+              if re.fullmatch(r"github-pages", name):
+                  return "Web Pages"
+              return None
+
+          def list_artifacts():
+              result = {}
+              total = None
+              for page in range(1, 1001):
+                  payload = api(f"/actions/artifacts?per_page=100&page={page}")
+                  if total is None:
+                      total = payload["total_count"]
+                  if payload["total_count"] != total:
+                      raise RuntimeError("Inventario mudou durante a consulta. Rode a previa novamente.")
+                  batch = payload["artifacts"]
+                  for row in batch:
+                      if row["id"] in result:
+                          raise RuntimeError("Paginacao inconsistente. Rode a previa novamente.")
+                      result[row["id"]] = row
+                  if len(batch) < 100:
+                      break
+              else:
+                  raise RuntimeError("Limite de paginacao atingido.")
+              if len(result) != total:
+                  raise RuntimeError("Inventario incompleto. Nenhum artefato foi excluido.")
+              return list(result.values())
+
+          def plan(rows):
+              groups = {k: [] for k in ("Android APK", "Web Pages",)}
+              for row in rows:
+                  group = category(row["name"])
+                  if group and not row["expired"]:
+                      groups[group].append(row)
+              keep, remove = {}, {}
+              for group, items in groups.items():
+                  ordered = sorted(items, key=lambda a: (a["created_at"], a["id"]), reverse=True)
+                  keep[group] = ordered[:KEEP]
+                  remove[group] = ordered[KEEP:]
+              return keep, remove
+
+          def fingerprint(keep, remove):
+              canonical = {
+                  "repository": REPO, "keep_count": KEEP,
+                  "keep": {k: sorted(a["id"] for a in v) for k, v in keep.items()},
+                  "remove": {k: sorted(a["id"] for a in v) for k, v in remove.items()},
+              }
+              return hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()
+
+          def gib(rows):
+              return sum(a["size_in_bytes"] for a in rows) / (1024 ** 3)
+
+          def summary(message):
+              print(message, flush=True)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+                  out.write(message + "\n")
+
+          def main():
+              if os.environ.get("GITHUB_REPOSITORY") != REPO or os.environ.get("GITHUB_REF") != "refs/heads/main":
+                  raise RuntimeError("Repositorio ou branch nao autorizados.")
+              mode = os.environ.get("CLEANUP_MODE", "")
+              if mode not in ("previa", "excluir"):
+                  raise RuntimeError("Modo desconhecido.")
+              rows = list_artifacts()
+              keep, remove = plan(rows)
+              protected = {a["id"] for v in keep.values() for a in v}
+              candidates = [a for v in remove.values() for a in v]
+              code = fingerprint(keep, remove)
+              expected = "EXCLUIR " + code
+              summary("# EvoluFit - Plano de limpeza")
+              summary("| Plataforma | Preservar | Excluir | GiB recuperaveis |\n|---|---:|---:|---:|")
+              for group in keep:
+                  summary(f"| {group} | {len(keep[group])} | {len(remove[group])} | {gib(remove[group]):.2f} |")
+              summary(f"\n**Total:** {len(candidates)} artefatos / {gib(candidates):.2f} GiB.")
+              summary("\n## Preservados")
+              for group, items in keep.items():
+                  for a in items:
+                      summary(f"- {group}: {a['name']} | ID {a['id']} | {a['created_at']}")
+              summary("\n## Fora do escopo (preservados)")
+              for a in rows:
+                  if category(a["name"]) is None or a["expired"]:
+                      summary(f"- {a['name']} | ID {a['id']} | expirado={a['expired']}")
+              summary("\n## Candidatos a exclusao")
+              for a in candidates:
+                  summary(f"- {a['name']} | ID {a['id']} | {a['created_at']} | {a['size_in_bytes'] / 1048576:.2f} MiB")
+              if mode == "previa":
+                  summary("\n## Confirmacao manual\nNenhum artefato excluido. Para confirmar este plano, execute o workflow em modo excluir e cole a frase abaixo:")
+                  summary("\n`" + expected + "`")
+                  return
+              if not hmac.compare_digest(os.environ.get("CLEANUP_CONFIRMATION", "").strip(), expected):
+                  summary("\n**CANCELADO:** confirmacao incorreta ou inventario alterado. Rode uma nova previa.")
+                  sys.exit(1)
+              # Check a fresh inventory before the first irreversible operation.
+              fresh_keep, fresh_remove = plan(list_artifacts())
+              if fingerprint(fresh_keep, fresh_remove) != code:
+                  raise RuntimeError("Plano mudou. Nenhum artefato excluido.")
+              # Refuse to delete packages from workflow runs still in progress.
+              run_ids = set()
+              for a in candidates:
+                  run_id = (a.get("workflow_run") or {}).get("id")
+                  if not isinstance(run_id, int):
+                      raise RuntimeError("Artefato sem identificacao de execucao. Nenhum arquivo excluido.")
+                  run_ids.add(run_id)
+              for run_id in sorted(run_ids):
+                  run = api(f"/actions/runs/{run_id}")
+                  if run.get("status") != "completed":
+                      raise RuntimeError(f"Execucao {run_id} ainda ativa. Rode nova previa quando terminar.")
+              fresh_keep, fresh_remove = plan(list_artifacts())
+              if fingerprint(fresh_keep, fresh_remove) != code:
+                  raise RuntimeError("Plano mudou durante a verificacao. Nenhum artefato excluido.")
+              deleted = []
+              try:
+                  for a in candidates:
+                      if a["id"] in protected or category(a["name"]) is None:
+                          raise RuntimeError("Artefato protegido ou fora do escopo.")
+                      api(f"/actions/artifacts/{a['id']}", "DELETE")
+                      deleted.append(a)
+                      print(f"Excluido: {a['id']}", flush=True)
+                      time.sleep(1)
+              finally:
+                  summary(f"\n**Excluidos nesta execucao:** {len(deleted)} artefatos / {gib(deleted):.2f} GiB.")
+              summary("\nLimpeza concluida. Codigo-fonte, releases, logs e demais dados nao foram alterados.")
+
+          main()
+          PY
